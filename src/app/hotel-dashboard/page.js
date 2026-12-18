@@ -63,6 +63,36 @@ export default function HotelDashboardPage() {
   const scheduleDirtyRef = useRef(false);
   const scheduleLockUntilRef = useRef(0);
 
+  const normalizeKey = (val) => String(val || '').trim().toLowerCase();
+
+  const itemBelongsToThisHotel = (item, order, targetHotel, targetRestId) => {
+    const cleanTarget = normalizeKey(targetHotel);
+    const itemHotel = item?.hotelName || item?.restaurantName || item?.restaurant || item?.hotel || item?.brand || '';
+    const itemHotelId = item?.hotelId || item?.restaurantId || '';
+
+    if (normalizeKey(itemHotel)) {
+      const matchesName = normalizeKey(itemHotel) === cleanTarget;
+      const matchesId = Boolean(targetRestId && itemHotelId && String(itemHotelId) === String(targetRestId));
+      return matchesName || matchesId;
+    }
+
+    if (targetRestId && itemHotelId) {
+      return String(itemHotelId) === String(targetRestId);
+    }
+
+    const orderHotel = order?.restaurant || order?.hotelName || order?.restaurantName || order?.hotel || order?.brand || '';
+    const orderHotelId = order?.restaurantId || order?.hotelId || '';
+    return (
+      normalizeKey(orderHotel) === cleanTarget ||
+      Boolean(targetRestId && orderHotelId && String(orderHotelId) === String(targetRestId))
+    );
+  };
+
+  const getHotelOrderItems = (order, targetHotel = hotelName, targetRestId = restaurantId) => {
+    const rawItems = Array.isArray(order?.items) ? order.items : [];
+    return rawItems.filter((item) => itemBelongsToThisHotel(item, order, targetHotel, targetRestId));
+  };
+
   // Helper to extract schedule fields matching the backend operatingHours structure
   const extractScheduleFromRecord = (record) => {
     if (!record || typeof record !== 'object') return null;
@@ -85,9 +115,10 @@ export default function HotelDashboardPage() {
   };
 
   // Helper to strictly calculate food-only total price using original menu prices from catalog with fallback name matching
-  const calculateFoodOnlyTotal = (order, currentMenu) => {
-    if (order.items && Array.isArray(order.items) && order.items.length > 0) {
-      return order.items.reduce((sum, item) => {
+  const calculateFoodOnlyTotal = (order, currentMenu, targetHotel = hotelName, targetRestId = restaurantId) => {
+    const hotelItems = getHotelOrderItems(order, targetHotel, targetRestId);
+    if (hotelItems.length > 0) {
+      return hotelItems.reduce((sum, item) => {
         const foodId = String(item.foodItem || item.id || '');
         const itemName = (item.name || item.englishName || '').trim().toLowerCase();
         
@@ -268,12 +299,26 @@ export default function HotelDashboardPage() {
 
         setMenuItems(formattedMenu);
 
-        // 2. Filter orders for this specific hotel dashboard
+        // 2. Filter orders for this specific hotel dashboard and keep only this hotel's ordered items
         const allOrders = Array.isArray(orderData) ? orderData : (orderData.orders || orderData.data || orderData.result || []);
-        const filteredOrders = allOrders.filter(o => {
-          const rest = o.restaurant || o.hotelName || o.restaurantName || o.hotel || o.brand || '';
-          return rest.trim().toLowerCase() === cleanTarget;
-        });
+        const filteredOrders = allOrders
+          .map(o => {
+            const rest = o.restaurant || o.hotelName || o.restaurantName || o.hotel || o.brand || '';
+            const restId = o.restaurantId || o.hotelId || '';
+            const orderMatchesHotel =
+              rest.trim().toLowerCase() === cleanTarget ||
+              Boolean(targetRestId && restId && String(restId) === String(targetRestId));
+            const hotelItems = getHotelOrderItems(o, targetHotel, targetRestId);
+
+            if (!orderMatchesHotel && hotelItems.length === 0) return null;
+            if (Array.isArray(o.items) && o.items.length > 0 && hotelItems.length === 0) return null;
+
+            return {
+              ...o,
+              items: hotelItems.length > 0 ? hotelItems : o.items
+            };
+          })
+          .filter(Boolean);
 
         // Check if there are any pending/new incoming orders to trigger alarm loop & popup modal
         const pendingOrders = filteredOrders.filter(o => !o.status || o.status === 'Pending' || o.status === 'Hub');
@@ -371,9 +416,16 @@ export default function HotelDashboardPage() {
     const socket = io(API_URL);
     socket.on('new-order', (newOrder) => {
       const rest = newOrder.restaurant || newOrder.hotelName || newOrder.restaurantName || newOrder.hotel || newOrder.brand || '';
-      if (rest.trim().toLowerCase() === storedHotel.trim().toLowerCase()) {
-        setOrders(prev => [newOrder, ...prev]);
-        setIncomingPopupOrder(newOrder); 
+      const hotelItems = getHotelOrderItems(newOrder, storedHotel, '');
+      const orderMatchesHotel = rest.trim().toLowerCase() === storedHotel.trim().toLowerCase();
+
+      if (orderMatchesHotel || hotelItems.length > 0) {
+        const scopedOrder = {
+          ...newOrder,
+          items: hotelItems.length > 0 ? hotelItems : newOrder.items
+        };
+        setOrders(prev => [scopedOrder, ...prev]);
+        setIncomingPopupOrder(scopedOrder); 
         const savedSound = localStorage.getItem('shopmatries_notification_sound') || 'bell';
         startAudioLoop(savedSound);
 
@@ -381,7 +433,7 @@ export default function HotelDashboardPage() {
         if ('Notification' in window && Notification.permission === 'granted') {
           const orderIdShort = (newOrder._id || newOrder.id || 'NEW').slice(-6);
           
-          const itemSummary = newOrder.items?.map(i => {
+          const itemSummary = scopedOrder.items?.map(i => {
             return `${i.quantity || i.qty || 1}x ${i.englishName || i.itemName || i.dishName || i.name || 'Food Item'}`;
           }).join(', ') || 'New Food Item';
           
@@ -556,7 +608,7 @@ export default function HotelDashboardPage() {
   );
 
   const totalRevenue = orders.reduce((sum, order) => {
-    return sum + calculateFoodOnlyTotal(order, menuItems);
+    return sum + calculateFoodOnlyTotal(order, menuItems, hotelName, restaurantId);
   }, 0);
 
   return (
@@ -572,67 +624,72 @@ export default function HotelDashboardPage() {
     >
       
       {/* INCOMING ORDER POPUP ALERT MODAL WITH ORIGINAL MENU PRICES */}
-      {incomingPopupOrder && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fadeIn">
-          <div className="bg-white border-2 border-orange-500 rounded-3xl p-5 max-w-sm w-full space-y-4 shadow-2xl text-center">
-            <div className="w-14 h-14 bg-orange-100 text-orange-600 rounded-full flex items-center justify-center mx-auto text-2xl font-black animate-bounce shadow-inner">
-              🔔
-            </div>
-            <div>
-              <span className="text-[10px] font-black uppercase text-red-600 bg-red-50 px-2 py-0.5 rounded-full border border-red-200">
-                New Order Received!
-              </span>
-              <h3 className="text-base font-black text-slate-950 mt-1">
-                Order #{(incomingPopupOrder._id || incomingPopupOrder.id || '').slice(-6)}
-              </h3>
-              <p className="text-[11px] text-slate-500 font-bold mt-0.5">
-                Customer: {incomingPopupOrder.customerName || 'Guest'} ({incomingPopupOrder.phone || 'No Phone'})
-              </p>
-              <p className="text-[10px] text-slate-400 font-mono mt-0.5">
-                Placed At: {incomingPopupOrder.createdAt ? new Date(incomingPopupOrder.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }) : 'Just now'}
-              </p>
-            </div>
+      {incomingPopupOrder && (() => {
+        const popupItems = getHotelOrderItems(incomingPopupOrder, hotelName, restaurantId);
+        const displayPopupItems = popupItems.length > 0 ? popupItems : (incomingPopupOrder.items || []);
 
-            <div className="bg-orange-50/70 border border-orange-200 rounded-2xl p-3 text-left space-y-1.5 max-h-40 overflow-y-auto">
-              <p className="text-[10px] font-black uppercase text-orange-800 border-b border-orange-200 pb-1">Ordered Items & Original Menu Prices</p>
-              {incomingPopupOrder.items?.map((item, idx) => {
-                const foodId = String(item.foodItem || item.id || '');
-                const itemName = (item.name || item.englishName || '').trim().toLowerCase();
-                const catalogItem = menuItems.find(m => 
-                  String(m._id) === foodId || (itemName && m.name.trim().toLowerCase() === itemName)
-                );
-                const itemPrice = catalogItem ? catalogItem.price : (item.basePrice || item.price || 0);
-                const itemQty = item.quantity || item.qty || 1;
-                return (
-                  <div key={idx} className="flex justify-between items-center text-xs text-slate-800 font-bold">
-                    <span>{itemQty}x {item.englishName || item.itemName || item.dishName || item.name || 'Food Item'}</span>
-                    <span className="font-mono text-orange-600">₹{itemPrice} each (Total: ₹{itemPrice * itemQty})</span>
-                  </div>
-                );
-              })}
-              <div className="pt-2 border-t border-orange-200 flex justify-between items-center text-xs font-black">
-                <span className="text-slate-900">Menu Food Total:</span>
-                <span className="text-orange-600 font-mono">₹{calculateFoodOnlyTotal(incomingPopupOrder, menuItems)}</span>
+        return (
+          <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fadeIn">
+            <div className="bg-white border-2 border-orange-500 rounded-3xl p-5 max-w-sm w-full space-y-4 shadow-2xl text-center">
+              <div className="w-14 h-14 bg-orange-100 text-orange-600 rounded-full flex items-center justify-center mx-auto text-2xl font-black animate-bounce shadow-inner">
+                🔔
+              </div>
+              <div>
+                <span className="text-[10px] font-black uppercase text-red-600 bg-red-50 px-2 py-0.5 rounded-full border border-red-200">
+                  New Order Received!
+                </span>
+                <h3 className="text-base font-black text-slate-950 mt-1">
+                  Order #{(incomingPopupOrder._id || incomingPopupOrder.id || '').slice(-6)}
+                </h3>
+                <p className="text-[11px] text-slate-500 font-bold mt-0.5">
+                  Customer: {incomingPopupOrder.customerName || 'Guest'} ({incomingPopupOrder.phone || 'No Phone'})
+                </p>
+                <p className="text-[10px] text-slate-400 font-mono mt-0.5">
+                  Placed At: {incomingPopupOrder.createdAt ? new Date(incomingPopupOrder.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }) : 'Just now'}
+                </p>
+              </div>
+
+              <div className="bg-orange-50/70 border border-orange-200 rounded-2xl p-3 text-left space-y-1.5 max-h-40 overflow-y-auto">
+                <p className="text-[10px] font-black uppercase text-orange-800 border-b border-orange-200 pb-1">Ordered Items & Original Menu Prices</p>
+                {displayPopupItems.map((item, idx) => {
+                  const foodId = String(item.foodItem || item.id || '');
+                  const itemName = (item.name || item.englishName || '').trim().toLowerCase();
+                  const catalogItem = menuItems.find(m => 
+                    String(m._id) === foodId || (itemName && m.name.trim().toLowerCase() === itemName)
+                  );
+                  const itemPrice = catalogItem ? catalogItem.price : (item.basePrice || item.price || 0);
+                  const itemQty = item.quantity || item.qty || 1;
+                  return (
+                    <div key={idx} className="flex justify-between items-center text-xs text-slate-800 font-bold">
+                      <span>{itemQty}x {item.englishName || item.itemName || item.dishName || item.name || 'Food Item'}</span>
+                      <span className="font-mono text-orange-600">₹{itemPrice} each (Total: ₹{itemPrice * itemQty})</span>
+                    </div>
+                  );
+                })}
+                <div className="pt-2 border-t border-orange-200 flex justify-between items-center text-xs font-black">
+                  <span className="text-slate-900">Menu Food Total:</span>
+                  <span className="text-orange-600 font-mono">₹{calculateFoodOnlyTotal(incomingPopupOrder, menuItems, hotelName, restaurantId)}</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-2">
+                <button
+                  onClick={() => updateOrderStatus(incomingPopupOrder._id || incomingPopupOrder.id, 'Preparing')}
+                  className="w-full bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs py-3.5 rounded-xl shadow-lg transition cursor-pointer active:scale-95"
+                >
+                  ✅ Accept & Prepare
+                </button>
+                <button
+                  onClick={() => updateOrderStatus(incomingPopupOrder._id || incomingPopupOrder.id, 'Rejected')}
+                  className="w-full bg-rose-500 hover:bg-rose-600 text-white font-black text-xs py-3.5 rounded-xl shadow-lg transition cursor-pointer active:scale-95"
+                >
+                  ❌ Reject Order
+                </button>
               </div>
             </div>
-
-            <div className="grid grid-cols-2 gap-2 pt-2">
-              <button
-                onClick={() => updateOrderStatus(incomingPopupOrder._id || incomingPopupOrder.id, 'Preparing')}
-                className="w-full bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs py-3.5 rounded-xl shadow-lg transition cursor-pointer active:scale-95"
-              >
-                ✅ Accept & Prepare
-              </button>
-              <button
-                onClick={() => updateOrderStatus(incomingPopupOrder._id || incomingPopupOrder.id, 'Rejected')}
-                className="w-full bg-rose-500 hover:bg-rose-600 text-white font-black text-xs py-3.5 rounded-xl shadow-lg transition cursor-pointer active:scale-95"
-              >
-                ❌ Reject Order
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Header & Status Banner */}
       <div className="bg-white border border-orange-100 p-4 rounded-3xl shadow-sm space-y-3">
@@ -710,7 +767,9 @@ export default function HotelDashboardPage() {
               const assignedRider = order.acceptedBy || order.riderName || order.deliveryPartner || null;
               const orderId = order._id || order.id || `order-${idx}`;
               const orderTimeStr = order.createdAt ? new Date(order.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }) : 'Just now';
-              const foodOnlyTotal = calculateFoodOnlyTotal(order, menuItems);
+              const foodOnlyTotal = calculateFoodOnlyTotal(order, menuItems, hotelName, restaurantId);
+              const hotelOrderItems = getHotelOrderItems(order, hotelName, restaurantId);
+              const displayOrderItems = hotelOrderItems.length > 0 ? hotelOrderItems : (order.items || []);
 
               return (
                 <div key={orderId} className="bg-white border border-orange-100 rounded-2xl p-3.5 space-y-3 shadow-xs">
@@ -758,7 +817,7 @@ export default function HotelDashboardPage() {
 
                   <div className="text-[11px] text-slate-600 space-y-1 pt-1 border-t border-orange-100">
                     <p className="text-[10px] font-bold uppercase text-slate-400">Ordered Items & Original Menu Prices:</p>
-                    {order.items?.map((item, i) => {
+                    {displayOrderItems.map((item, i) => {
                       const foodId = String(item.foodItem || item.id || '');
                       const itemName = (item.name || item.englishName || '').trim().toLowerCase();
                       const catalogItem = menuItems.find(m => 

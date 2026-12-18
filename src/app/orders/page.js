@@ -8,6 +8,7 @@ export default function DeliveryLiveOrders() {
   const [isDeliveryLoggedIn, setIsDeliveryLoggedIn] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [orders, setOrders] = useState([]);
+  const [taxPackagingSettings, setTaxPackagingSettings] = useState(null);
   
   const [activeTab, setActiveTab] = useState('live');
   const [deliveryPartnerName, setDeliveryPartnerName] = useState('Delivery Partner');
@@ -15,6 +16,257 @@ export default function DeliveryLiveOrders() {
   const [selectedOrderForInvoice, setSelectedOrderForInvoice] = useState(null);
 
   const invoiceRef = useRef(null);
+
+  const normalizeName = (val) => String(val || '').trim().toLowerCase();
+
+  const parseChargeNumber = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+    const cleaned = String(val).replace(/[^0-9.-]+/g, '');
+    if (!cleaned) return null;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const pickFirstCharge = (sources, keys, fallback = null) => {
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      for (const key of keys) {
+        if (Object.prototype.hasOwnProperty.call(src, key)) {
+          const parsed = parseChargeNumber(src[key]);
+          if (parsed !== null) return parsed;
+        }
+      }
+    }
+    return fallback;
+  };
+
+  const getItemHotelName = (item, ord) => {
+    return (
+      item?.hotelName ||
+      item?.restaurantName ||
+      item?.restaurant ||
+      item?.brandName ||
+      item?.brand ||
+      ord?.hotelName ||
+      ord?.restaurant ||
+      ord?.brand ||
+      'Partner Hotel'
+    );
+  };
+
+  const getOrderHotelsWithItems = (ord) => {
+    const rawItems = Array.isArray(ord?.items) ? ord.items : [];
+    const fallbackHotel =
+      ord?.hotelName ||
+      ord?.restaurant ||
+      ord?.brand ||
+      (rawItems[0] && getItemHotelName(rawItems[0], ord)) ||
+      'Partner Hotel';
+
+    const groupedMap = new Map();
+
+    rawItems.forEach((item) => {
+      const hotelLabel = String(getItemHotelName(item, ord)).trim() || fallbackHotel;
+      const key = normalizeName(hotelLabel);
+      if (!groupedMap.has(key)) {
+        groupedMap.set(key, {
+          hotelName: hotelLabel,
+          items: []
+        });
+      }
+      groupedMap.get(key).items.push(item);
+    });
+
+    if (groupedMap.size === 0) {
+      groupedMap.set(normalizeName(fallbackHotel), {
+        hotelName: fallbackHotel,
+        items: []
+      });
+    }
+
+    return Array.from(groupedMap.values());
+  };
+
+  const resolveSettingsTaxAndPackaging = (settingsObj, itemTotal, hotelCount) => {
+    if (!settingsObj || typeof settingsObj !== 'object') {
+      return { tax: null, packaging: null };
+    }
+    const root = settingsObj?.data || settingsObj?.settings || settingsObj;
+
+    const taxEnabled =
+      root?.taxEnabled ?? root?.taxesEnabled ?? root?.gstEnabled ?? true;
+    const packagingEnabled =
+      root?.packagingEnabled ?? root?.packingEnabled ?? root?.packagingChargesEnabled ?? true;
+
+    let tax = null;
+    if (taxEnabled !== false) {
+      const fixedTax = pickFirstCharge(
+        [root, root?.tax, root?.taxes, root?.gst],
+        ['taxAmount', 'taxes', 'tax', 'gstAmount', 'fixedTax', 'flatTax'],
+        null
+      );
+      const taxPercent = pickFirstCharge(
+        [root, root?.tax, root?.taxes, root?.gst],
+        ['taxPercent', 'taxPercentage', 'gstPercent', 'gstRate', 'rate'],
+        null
+      );
+      if (fixedTax !== null) {
+        tax = fixedTax;
+      } else if (taxPercent !== null) {
+        tax = Number(((itemTotal * taxPercent) / 100).toFixed(2));
+      }
+    } else {
+      tax = 0;
+    }
+
+    let packaging = null;
+    if (packagingEnabled !== false) {
+      const fixedPackaging = pickFirstCharge(
+        [root, root?.packaging, root?.packing],
+        [
+          'packagingFee',
+          'packagingCharge',
+          'packagingCharges',
+          'packingCharge',
+          'packingCharges',
+          'packaging',
+          'perOrderPackaging',
+          'flatPackaging'
+        ],
+        null
+      );
+      const perHotelPackaging = pickFirstCharge(
+        [root, root?.packaging, root?.packing],
+        ['perHotelPackaging', 'packagingPerHotel', 'hotelPackagingCharge'],
+        null
+      );
+      const perItemPackaging = pickFirstCharge(
+        [root, root?.packaging, root?.packing],
+        ['perItemPackaging', 'packagingPerItem', 'itemPackagingCharge'],
+        null
+      );
+      if (fixedPackaging !== null) {
+        packaging = fixedPackaging;
+      } else if (perHotelPackaging !== null) {
+        packaging = perHotelPackaging * Math.max(1, hotelCount);
+      } else if (perItemPackaging !== null) {
+        packaging = perItemPackaging;
+      }
+    } else {
+      packaging = 0;
+    }
+
+    return { tax, packaging };
+  };
+
+  const getOrderChargeBreakdown = (ord) => {
+    const rawItems = Array.isArray(ord?.items) ? ord.items : [];
+    const hotelCount = getOrderHotelsWithItems(ord).length;
+    const computedItemTotal = rawItems.reduce((sum, item) => {
+      const qty = parseChargeNumber(item?.quantity ?? item?.qty) ?? 1;
+      const unitPrice = parseChargeNumber(item?.price ?? item?.unitPrice ?? item?.basePrice) ?? 0;
+      return sum + unitPrice * qty;
+    }, 0);
+
+    const billingSources = [
+      ord,
+      ord?.charges,
+      ord?.chargeBreakdown,
+      ord?.bill,
+      ord?.billDetails,
+      ord?.pricing,
+      ord?.priceBreakdown,
+      ord?.fees,
+      ord?.meta
+    ];
+
+    const itemTotal =
+      pickFirstCharge(
+        billingSources,
+        ['itemTotal', 'itemsTotal', 'subtotal', 'subTotal', 'foodTotal', 'itemsSubtotal'],
+        null
+      ) ?? computedItemTotal;
+
+    const deliveryFee =
+      pickFirstCharge(
+        billingSources,
+        ['deliveryFee', 'deliveryCharge', 'deliveryCharges', 'shippingFee', 'delivery_fee', 'delivery_charge'],
+        null
+      ) ?? 30;
+
+    const settingsResolved = resolveSettingsTaxAndPackaging(
+      taxPackagingSettings,
+      itemTotal,
+      hotelCount
+    );
+
+    const orderTax = pickFirstCharge(
+      billingSources,
+      ['taxAmount', 'taxes', 'tax', 'gst', 'gstAmount', 'cgst', 'sgst', 'taxCharges', 'taxesAndCharges', 'tax_amount'],
+      null
+    );
+    const taxAmount = orderTax !== null ? orderTax : (settingsResolved.tax ?? 0);
+
+    const orderPackaging = pickFirstCharge(
+      billingSources,
+      [
+        'packagingFee',
+        'packagingCharge',
+        'packagingCharges',
+        'packingCharge',
+        'packingCharges',
+        'packaging',
+        'parcelCharge',
+        'parcelCharges',
+        'containerCharge',
+        'packaging_fee',
+        'packaging_charge'
+      ],
+      null
+    );
+    const packagingFee = orderPackaging !== null ? orderPackaging : (settingsResolved.packaging ?? 0);
+
+    const platformFee =
+      pickFirstCharge(
+        billingSources,
+        ['platformFee', 'platformCharge', 'handlingFee', 'convenienceFee', 'serviceFee', 'platform_fee'],
+        null
+      ) ?? 0;
+
+    const discountAmount =
+      pickFirstCharge(
+        billingSources,
+        ['discountAmount', 'discount', 'promoDiscount', 'couponDiscount', 'offerDiscount', 'savings'],
+        null
+      ) ?? 0;
+
+    const explicitTotal = pickFirstCharge(
+      billingSources,
+      ['totalPrice', 'grandTotal', 'finalAmount', 'estimatedPrice', 'totalAmount', 'payableAmount'],
+      null
+    );
+
+    const computedTotal = Math.max(
+      0,
+      itemTotal + deliveryFee + taxAmount + packagingFee + platformFee - discountAmount
+    );
+
+    const totalPrice =
+      explicitTotal !== null && (orderTax !== null || orderPackaging !== null || taxPackagingSettings === null)
+        ? explicitTotal
+        : computedTotal;
+
+    return {
+      itemTotal,
+      deliveryFee,
+      taxAmount,
+      packagingFee,
+      platformFee,
+      discountAmount,
+      totalPrice
+    };
+  };
 
   useEffect(() => {
     const deliveryAuth = localStorage.getItem('shopmatries_is_delivery_partner');
@@ -102,6 +354,22 @@ export default function DeliveryLiveOrders() {
     registerFCMToken();
   }, []);
 
+  const fetchTaxPackagingSettings = () => {
+    const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://food-cgs4.onrender.com';
+    const stamp = Date.now();
+
+    fetch(`${API_URL}/api/settings/taxes-and-charges?_t=${stamp}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data === 'object') {
+          setTaxPackagingSettings(data);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to fetch tax/packaging settings:', err);
+      });
+  };
+
   const fetchOrders = () => {
     const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://food-cgs4.onrender.com';
 
@@ -121,6 +389,7 @@ export default function DeliveryLiveOrders() {
   useEffect(() => {
     if (!isDeliveryLoggedIn) return;
 
+    fetchTaxPackagingSettings();
     fetchOrders();
 
     const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://food-cgs4.onrender.com';
@@ -135,6 +404,7 @@ export default function DeliveryLiveOrders() {
 
     socket.on('connect', () => {
       console.log('⚡ Delivery Live Orders socket connected:', socket.id);
+      fetchTaxPackagingSettings();
       fetchOrders();
     });
 
@@ -261,25 +531,26 @@ export default function DeliveryLiveOrders() {
 
     const orderId = ord._id || ord.id || 'N/A';
     const customerName = ord.customerName || ord.name || 'Valued Customer';
-    const hotelName = ord.hotelName || ord.restaurant || ord.brand || (ord.items && ord.items[0]?.hotelName) || 'Partner Hotel';
+    const hotelGroups = getOrderHotelsWithItems(ord);
+    const hotelName = hotelGroups.map(g => g.hotelName).join(', ') || 'Partner Hotel';
     const orderTime = formatOrderDateTime(ord.createdAt || ord.time);
-    const deliveryFee = ord.deliveryFee || 30;
-    const totalPrice = ord.totalPrice || ord.estimatedPrice || 0;
+    const charges = getOrderChargeBreakdown(ord);
 
     let itemsHtml = '';
-    if (ord.items && Array.isArray(ord.items)) {
-      ord.items.forEach(item => {
+    hotelGroups.forEach(group => {
+      itemsHtml += `<div style="font-weight:bold; margin-top:4px; margin-bottom:2px;">[${group.hotelName}]</div>`;
+      group.items.forEach(item => {
         const itemName = item.name || item.englishName || 'Item';
         const itemQty = item.quantity || item.qty || 1;
         const itemPrice = (item.price || 0) * itemQty;
         itemsHtml += `
-          <div style="display:flex; justify-content:space-between; margin-bottom: 4px;">
+          <div style="display:flex; justify-content:space-between; margin-bottom: 3px;">
             <span>${itemQty}x ${itemName}</span>
             <span>Rs.${itemPrice}</span>
           </div>
         `;
       });
-    }
+    });
 
     printWindow.document.write(`
       <!DOCTYPE html>
@@ -314,14 +585,29 @@ export default function DeliveryLiveOrders() {
           <div class="divider"></div>
           <div class="bold">ITEMS:</div>
           ${itemsHtml}
-          <div style="display:flex; justify-content:space-between; margin-top: 4px;">
-            <span>Delivery Fee</span>
-            <span>Rs.${deliveryFee}</span>
+          <div class="divider"></div>
+          <div style="display:flex; justify-content:space-between; margin-top: 3px;">
+            <span>Item Total</span>
+            <span>Rs.${charges.itemTotal}</span>
           </div>
+          <div style="display:flex; justify-content:space-between; margin-top: 3px;">
+            <span>Delivery Fee</span>
+            <span>Rs.${charges.deliveryFee}</span>
+          </div>
+          <div style="display:flex; justify-content:space-between; margin-top: 3px;">
+            <span>Taxes / GST</span>
+            <span>Rs.${charges.taxAmount}</span>
+          </div>
+          <div style="display:flex; justify-content:space-between; margin-top: 3px;">
+            <span>Packaging</span>
+            <span>Rs.${charges.packagingFee}</span>
+          </div>
+          ${charges.platformFee > 0 ? `<div style="display:flex; justify-content:space-between; margin-top: 3px;"><span>Platform Fee</span><span>Rs.${charges.platformFee}</span></div>` : ''}
+          ${charges.discountAmount > 0 ? `<div style="display:flex; justify-content:space-between; margin-top: 3px;"><span>Discount</span><span>-Rs.${charges.discountAmount}</span></div>` : ''}
           <div class="divider"></div>
           <div class="flex-between bold" style="font-size: 13px;">
             <span>TOTAL:</span>
-            <span>Rs.${totalPrice}</span>
+            <span>Rs.${charges.totalPrice}</span>
           </div>
           <div class="divider"></div>
           <div class="text-center" style="font-size: 10px; margin-top: 8px;">
@@ -409,7 +695,8 @@ export default function DeliveryLiveOrders() {
               const isAlreadyAccepted = Boolean(assignedPartner);
               const isRejectedByHotel = ord.status === 'Rejected';
 
-              const orderHotelName = ord.hotelName || ord.restaurant || ord.brand || (ord.items && ord.items[0]?.hotelName) || (ord.items && ord.items[0]?.restaurant) || (ord.items && ord.items[0]?.brand) || 'Partner Hotel';
+              const hotelGroups = getOrderHotelsWithItems(ord);
+              const charges = getOrderChargeBreakdown(ord);
 
               const rawAddress = ord.address || ord.deliveryAddress || ord.location || 'Exact address not provided';
               const cleanAddressEnglish = rawAddress.replace(/\[GPS:[^\]]+\]/g, '').trim();
@@ -419,18 +706,20 @@ export default function DeliveryLiveOrders() {
                   
                   <div className="flex justify-between items-center">
                     <div className="flex flex-col space-y-0.5">
-                      <div className="flex items-center space-x-1.5">
+                      <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
                         <span className="text-xs font-black font-mono text-orange-600">#{orderId ? orderId.slice(-6) : (idx + 1)}</span>
-                        <span className="bg-orange-100 text-orange-800 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
-                          🏨 {orderHotelName}
-                        </span>
+                        {hotelGroups.map((group, gIdx) => (
+                          <span key={gIdx} className="bg-orange-100 text-orange-800 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+                            🏨 {group.hotelName}
+                          </span>
+                        ))}
                       </div>
                       <span className="text-[10px] font-bold text-slate-500">📅 {displayTime}</span>
                     </div>
                     <div className="text-right flex items-center gap-2">
                       <div>
                         <span className="text-[9px] uppercase font-bold text-slate-400 mr-1">TOTAL</span>
-                        <span className="text-sm font-black text-orange-600 font-mono">₹{ord.totalPrice || ord.estimatedPrice || 0}</span>
+                        <span className="text-sm font-black text-orange-600 font-mono">₹{charges.totalPrice}</span>
                       </div>
                       <button
                         onClick={() => setSelectedOrderForInvoice(ord)}
@@ -509,47 +798,91 @@ export default function DeliveryLiveOrders() {
                             onClick={() => handleCheckpointUpdate(orderId, 'Hub', 0, assignedPartner)}
                             className={`py-2 px-3 rounded-xl text-[10px] font-bold border transition cursor-pointer active:scale-95 ${ord.progress === 0 ? 'bg-orange-500 text-white border-orange-500 shadow-sm' : 'bg-orange-50/30 text-slate-700 border-orange-100 hover:bg-orange-50'}`}
                           >
-                            1. Hub (0%)
+1. Hub (0%)
                           </button>
                           <button 
                             onClick={() => handleCheckpointUpdate(orderId, 'Picked', 35, assignedPartner)}
                             className={`py-2 px-3 rounded-xl text-[10px] font-bold border transition cursor-pointer active:scale-95 ${ord.progress === 35 ? 'bg-orange-500 text-white border-orange-500 shadow-sm' : 'bg-orange-50/30 text-slate-700 border-orange-100 hover:bg-orange-50'}`}
                           >
-                            2. Picked (35%)
+2. Picked (35%)
                           </button>
                           <button 
                             onClick={() => handleCheckpointUpdate(orderId, 'Near Area', 70, assignedPartner)}
                             className={`py-2 px-3 rounded-xl text-[10px] font-bold border transition cursor-pointer active:scale-95 ${ord.progress === 70 ? 'bg-orange-500 text-white border-orange-500 shadow-sm' : 'bg-orange-50/30 text-slate-700 border-orange-100 hover:bg-orange-50'}`}
                           >
-                            3. Near Area (70%)
+3. Near Area (70%)
                           </button>
                           <button 
                             onClick={() => handleCheckpointUpdate(orderId, 'Delivered', 100, assignedPartner)}
                             className={`py-2 px-3 rounded-xl text-[10px] font-bold border transition cursor-pointer active:scale-95 ${ord.progress === 100 ? 'bg-orange-500 text-white border-orange-500 shadow-sm' : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'}`}
                           >
-                            4. Delivered (100%)
+4. Delivered (100%)
                           </button>
                         </div>
                       </div>
                     </>
                   )}
 
-                  <div className="space-y-1.5 pt-2 border-t border-orange-100">
+                  <div className="space-y-2 pt-2 border-t border-orange-100">
                     <div className="flex justify-between items-center">
-                      <p className="text-[10px] font-bold uppercase text-slate-400">Order Items Breakdown</p>
+                      <p className="text-[10px] font-bold uppercase text-slate-400">Order Items Breakdown (By Hotel)</p>
                     </div>
                     
-                    <div className="space-y-1">
-                      {ord.items?.map((item, i) => (
-                        <div key={i} className="flex justify-between items-center text-xs bg-orange-50/30 p-2 rounded-lg border border-orange-100">
-                          <span className="text-slate-800 font-medium">{item.name || item.englishName || 'Item'} <span className="text-slate-400 text-[10px]">({item.quantity || item.qty} qty)</span></span>
-                          <span className="font-mono font-bold text-orange-600">₹{(item.price || 0) * (item.quantity || item.qty || 1)}</span>
+                    <div className="space-y-2">
+                      {hotelGroups.map((group, gIdx) => (
+                        <div key={gIdx} className="space-y-1 bg-orange-50/20 p-2 rounded-xl border border-orange-100/80">
+                          <p className="text-[10px] font-black text-orange-800 uppercase tracking-wide">
+                            🏨 {group.hotelName}
+                          </p>
+                          {group.items.map((item, i) => {
+                            const qty = item.quantity || item.qty || 1;
+                            const price = (item.price || 0) * qty;
+                            return (
+                              <div key={i} className="flex justify-between items-center text-xs bg-orange-50/40 p-2 rounded-lg border border-orange-100">
+                                <span className="text-slate-800 font-medium">
+                                  {item.name || item.englishName || 'Item'}{' '}
+                                  <span className="text-slate-400 text-[10px]">({qty} qty)</span>
+                                </span>
+                                <span className="font-mono font-bold text-orange-600">₹{price}</span>
+                              </div>
+                            );
+                          })}
                         </div>
                       ))}
 
-                      <div className="flex justify-between items-center text-xs bg-orange-50/60 p-2 rounded-lg border border-orange-200">
-                        <span className="text-orange-900 font-bold">🛵 Delivery Fee</span>
-                        <span className="font-mono font-bold text-orange-700">₹{ord.deliveryFee || 30}</span>
+                      <div className="bg-orange-50/60 p-2.5 rounded-xl border border-orange-200 space-y-1 text-xs">
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-700 font-semibold">🍽️ Item Total</span>
+                          <span className="font-mono font-bold text-slate-900">₹{charges.itemTotal}</span>
+                        </div>
+                        <div className="flex justify-between items-center">
+                          <span className="text-orange-900 font-bold">🛵 Delivery Fee</span>
+                          <span className="font-mono font-bold text-orange-700">₹{charges.deliveryFee}</span>
+                        </div>
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-700 font-semibold">🧾 Taxes / GST</span>
+                          <span className="font-mono font-bold text-slate-900">₹{charges.taxAmount}</span>
+                        </div>
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-700 font-semibold">📦 Packaging Charges</span>
+                          <span className="font-mono font-bold text-slate-900">₹{charges.packagingFee}</span>
+                        </div>
+                        {charges.platformFee > 0 && (
+                          <div className="flex justify-between items-center">
+                            <span className="text-slate-700 font-semibold">⚙️ Platform Fee</span>
+                            <span className="font-mono font-bold text-slate-900">₹{charges.platformFee}</span>
+                          </div>
+                        )}
+                        {charges.discountAmount > 0 && (
+                          <div className="flex justify-between items-center">
+                            <span className="text-emerald-700 font-semibold">🏷️ Discount / Promo</span>
+                            <span className="font-mono font-bold text-emerald-700">-₹{charges.discountAmount}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between items-center pt-1 border-t border-orange-200/80">
+                          <span className="text-slate-900 font-black">💰 Grand Total</span>
+                          <span className="font-mono font-black text-orange-700">₹{charges.totalPrice}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -592,75 +925,112 @@ export default function DeliveryLiveOrders() {
       )}
 
       {/* Thermal Receipt Preview Modal */}
-      {selectedOrderForInvoice && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl relative max-h-[90vh] overflow-y-auto">
-            
-            {/* Close Button */}
-            <button
-              onClick={() => setSelectedOrderForInvoice(null)}
-              className="absolute top-4 right-4 bg-slate-100 hover:bg-slate-200 text-slate-600 w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs cursor-pointer"
-            >
-              ✕
-            </button>
+      {selectedOrderForInvoice && (() => {
+        const invoiceGroups = getOrderHotelsWithItems(selectedOrderForInvoice);
+        const invoiceCharges = getOrderChargeBreakdown(selectedOrderForInvoice);
 
-            {/* Thermal Black & White Preview Area */}
-            <div ref={invoiceRef} className="bg-white text-black font-mono p-4 border border-black rounded-xl space-y-3 text-xs">
-              <div className="text-center font-bold text-sm tracking-widest border-b border-black pb-2">
-                BUYBRIGG
-                <div className="text-[10px] font-normal">INVOICE RECEIPT</div>
-              </div>
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl relative max-h-[90vh] overflow-y-auto">
+              
+              {/* Close Button */}
+              <button
+                onClick={() => setSelectedOrderForInvoice(null)}
+                className="absolute top-4 right-4 bg-slate-100 hover:bg-slate-200 text-slate-600 w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs cursor-pointer"
+              >
+                ✕
+              </button>
 
-              <div className="space-y-1 text-[11px] border-b border-black pb-2">
-                <div><span className="font-bold">ID:</span> #{selectedOrderForInvoice._id ? selectedOrderForInvoice._id.slice(-6) : 'N/A'}</div>
-                <div><span className="font-bold">Time:</span> {formatOrderDateTime(selectedOrderForInvoice.createdAt || selectedOrderForInvoice.time)}</div>
-                <div><span className="font-bold">Customer:</span> {selectedOrderForInvoice.customerName || selectedOrderForInvoice.name || 'Valued Customer'}</div>
-                <div><span className="font-bold">Hotel:</span> {selectedOrderForInvoice.hotelName || selectedOrderForInvoice.restaurant || selectedOrderForInvoice.brand || 'Partner Hotel'}</div>
-              </div>
+              {/* Thermal Black & White Preview Area */}
+              <div ref={invoiceRef} className="bg-white text-black font-mono p-4 border border-black rounded-xl space-y-3 text-xs">
+                <div className="text-center font-bold text-sm tracking-widest border-b border-black pb-2">
+                  BUYBRIGG
+                  <div className="text-[10px] font-normal">INVOICE RECEIPT</div>
+                </div>
 
-              <div className="space-y-1.5 border-b border-black pb-2">
-                <div className="font-bold uppercase text-[10px]">Items:</div>
-                {selectedOrderForInvoice.items?.map((item, i) => (
-                  <div key={i} className="flex justify-between items-center text-[11px]">
-                    <span>{item.quantity || item.qty || 1}x {item.name || item.englishName || 'Item'}</span>
-                    <span>₹{(item.price || 0) * (item.quantity || item.qty || 1)}</span>
+                <div className="space-y-1 text-[11px] border-b border-black pb-2">
+                  <div><span className="font-bold">ID:</span> #{selectedOrderForInvoice._id ? selectedOrderForInvoice._id.slice(-6) : 'N/A'}</div>
+                  <div><span className="font-bold">Time:</span> {formatOrderDateTime(selectedOrderForInvoice.createdAt || selectedOrderForInvoice.time)}</div>
+                  <div><span className="font-bold">Customer:</span> {selectedOrderForInvoice.customerName || selectedOrderForInvoice.name || 'Valued Customer'}</div>
+                  <div><span className="font-bold">Hotel:</span> {invoiceGroups.map(g => g.hotelName).join(', ') || 'Partner Hotel'}</div>
+                </div>
+
+                <div className="space-y-1.5 border-b border-black pb-2">
+                  <div className="font-bold uppercase text-[10px]">Items:</div>
+                  {invoiceGroups.map((group, gIdx) => (
+                    <div key={gIdx} className="space-y-1">
+                      <div className="font-bold text-[10px]">[{group.hotelName}]</div>
+                      {group.items.map((item, i) => (
+                        <div key={i} className="flex justify-between items-center text-[11px]">
+                          <span>{item.quantity || item.qty || 1}x {item.name || item.englishName || 'Item'}</span>
+                          <span>₹{(item.price || 0) * (item.quantity || item.qty || 1)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-1 text-[11px] border-b border-black pb-2">
+                  <div className="flex justify-between items-center">
+                    <span>Item Total</span>
+                    <span>₹{invoiceCharges.itemTotal}</span>
                   </div>
-                ))}
-                <div className="flex justify-between items-center text-[11px] pt-1">
-                  <span>Delivery Fee</span>
-                  <span>₹{selectedOrderForInvoice.deliveryFee || 30}</span>
+                  <div className="flex justify-between items-center">
+                    <span>Delivery Fee</span>
+                    <span>₹{invoiceCharges.deliveryFee}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span>Taxes / GST</span>
+                    <span>₹{invoiceCharges.taxAmount}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span>Packaging</span>
+                    <span>₹{invoiceCharges.packagingFee}</span>
+                  </div>
+                  {invoiceCharges.platformFee > 0 && (
+                    <div className="flex justify-between items-center">
+                      <span>Platform Fee</span>
+                      <span>₹{invoiceCharges.platformFee}</span>
+                    </div>
+                  )}
+                  {invoiceCharges.discountAmount > 0 && (
+                    <div className="flex justify-between items-center">
+                      <span>Discount</span>
+                      <span>-₹{invoiceCharges.discountAmount}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-between items-center font-bold text-sm pt-1">
+                  <span>TOTAL:</span>
+                  <span>₹{invoiceCharges.totalPrice}</span>
+                </div>
+
+                <div className="text-center text-[10px] pt-2 border-t border-black">
+                  *** THANK YOU! ***
                 </div>
               </div>
 
-              <div className="flex justify-between items-center font-bold text-sm pt-1">
-                <span>TOTAL:</span>
-                <span>₹{selectedOrderForInvoice.totalPrice || selectedOrderForInvoice.estimatedPrice || 0}</span>
+              {/* Action Buttons: Thermal Print & Close */}
+              <div className="flex gap-2 pt-2">
+                <button
+                  onClick={handlePrintThermalInvoice}
+                  className="flex-1 bg-black hover:bg-slate-800 text-white text-xs font-bold py-3 rounded-xl shadow transition cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <span>🖨️</span> Print Thermal Receipt
+                </button>
+                <button
+                  onClick={() => setSelectedOrderForInvoice(null)}
+                  className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-4 py-3 rounded-xl transition cursor-pointer"
+                >
+                  Close
+                </button>
               </div>
 
-              <div className="text-center text-[10px] pt-2 border-t border-black">
-                *** THANK YOU! ***
-              </div>
             </div>
-
-            {/* Action Buttons: Thermal Print & Close */}
-            <div className="flex gap-2 pt-2">
-              <button
-                onClick={handlePrintThermalInvoice}
-                className="flex-1 bg-black hover:bg-slate-800 text-white text-xs font-bold py-3 rounded-xl shadow transition cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                <span>🖨️</span> Print Thermal Receipt
-              </button>
-              <button
-                onClick={() => setSelectedOrderForInvoice(null)}
-                className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-4 py-3 rounded-xl transition cursor-pointer"
-              >
-                Close
-              </button>
-            </div>
-
           </div>
-        </div>
-      )}
+        );
+      })()}
 
     </div>
   );
